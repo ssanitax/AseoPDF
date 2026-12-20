@@ -632,16 +632,24 @@ window.AseoTools = window.AseoTools || {};
         const doc = await Aseo.loadPdf(state.pdfBytes);
         const embedded = await doc.embedPng(state.sigBytes);
         const pages = doc.getPages();
-        state.placements.forEach((p) => {
+        for (const p of state.placements) {
           const page = pages[p.pageIndex];
-          if (!page) return;
+          if (!page) continue;
+          // Placements are in "as displayed" coordinates (bottom-left origin).
+          // Convert to real PDF space: handles page rotation and boxes that
+          // don't start at (0,0), common in scanned / bank PDFs.
+          const jsPage = await state.pdfDoc.getPage(p.pageIndex + 1);
+          const vp = jsPage.getViewport({ scale: 1 });
+          const [px, py] = vp.convertToPdfPoint(p.x, vp.height - p.y);
+          const rot = ((jsPage.rotate % 360) + 360) % 360;
           page.drawImage(embedded, {
-            x: p.x,
-            y: p.y,
+            x: px,
+            y: py,
             width: p.width,
             height: p.height,
+            rotate: PDFLib.degrees(rot),
           });
-        });
+        }
         const out = await doc.save();
         Aseo.downloadBytes(out, `${Aseo.baseName(state.fileName)}-firmado.pdf`, "application/pdf");
         setStatus(`Listo. ${state.placements.length} firma${state.placements.length === 1 ? "" : "s"} aplicadas.`);
