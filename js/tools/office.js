@@ -826,20 +826,37 @@ window.AseoTools = window.AseoTools || {};
   window.AseoTools["excel-a-pdf"] = async function (body) {
     let workbook = null;
 
+    function chosenSheets() {
+      return [...body.querySelectorAll("#sheetList input[type=checkbox]:checked")].map((c) => c.value);
+    }
+
+    function refreshSheetCount() {
+      const n = chosenSheets().length;
+      const total = workbook ? workbook.SheetNames.length : 0;
+      const info = body.querySelector("#sheetCount");
+      if (info) info.textContent = total ? `${n} de ${total} hoja${total === 1 ? "" : "s"} marcada${n === 1 ? "" : "s"}` : "";
+    }
+
     simpleDropUI(body, {
-      lede: "Convierte una hoja de Excel o CSV a PDF con páginas y márgenes correctos.",
+      lede: "Convierte una o varias hojas de Excel (o un CSV) a un solo PDF con páginas y márgenes correctos.",
       browse: "Elegir Excel / CSV",
       runLabel: "Convertir a PDF",
       accept: ".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv",
       multiple: false,
       filter: (f) => /\.(xlsx|xls|csv)$/i.test(f.name),
       optionsHtml: `
-        <label class="opt-row"><span>Hoja</span>
-          <select id="sheetName"><option value="">—</option></select>
-        </label>
+        <div class="opt-row sheet-pick">
+          <span>Hojas</span>
+          <div id="sheetList" class="sheet-list"><p class="help">Elige un archivo para ver sus hojas.</p></div>
+          <div class="sheet-pick-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="sheetAll">Todas</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="sheetNone">Ninguna</button>
+            <small id="sheetCount"></small>
+          </div>
+        </div>
         <label class="opt-row"><span>Orientación</span>
           <select id="sheetOrient">
-            <option value="auto" selected>Automática</option>
+            <option value="auto" selected>Automática (por hoja)</option>
             <option value="portrait">Vertical</option>
             <option value="landscape">Horizontal</option>
           </select>
@@ -847,121 +864,160 @@ window.AseoTools = window.AseoTools || {};
         <label class="opt-row check-row"><input type="checkbox" id="sheetHeader" checked /><span>Repetir la primera fila en cada página</span></label>
         <label class="opt-row check-row"><input type="checkbox" id="sheetGrid" checked /><span>Mostrar cuadrícula</span></label>`,
       onFilesChange: async (files) => {
-        const sel = body.querySelector("#sheetName");
-        if (!sel) return;
-        sel.innerHTML = "";
+        const list = body.querySelector("#sheetList");
+        if (!list) return;
         workbook = null;
-        if (!files.length) {
-          sel.innerHTML = `<option value="">—</option>`;
-          return;
-        }
+        list.innerHTML = `<p class="help">Elige un archivo para ver sus hojas.</p>`;
+        refreshSheetCount();
+        if (!files.length) return;
         try {
           const buf = await files[0].arrayBuffer();
           workbook = XLSX.read(buf, { type: "array", cellStyles: true });
+          list.innerHTML = "";
           workbook.SheetNames.forEach((name, idx) => {
-            const opt = document.createElement("option");
-            opt.value = name;
-            opt.textContent = name;
-            if (idx === 0) opt.selected = true;
-            sel.appendChild(opt);
+            const row = document.createElement("label");
+            row.className = "check-row sheet-item";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.value = name;
+            cb.checked = idx === 0;
+            cb.addEventListener("change", refreshSheetCount);
+            const span = document.createElement("span");
+            span.textContent = name;
+            row.append(cb, span);
+            list.appendChild(row);
           });
+          refreshSheetCount();
         } catch (err) {
           console.error(err);
-          sel.innerHTML = `<option value="">Error al leer hojas</option>`;
+          list.innerHTML = `<p class="help">No se pudieron leer las hojas.</p>`;
         }
       },
       onRun: async (files, { status }) => {
-        Aseo.setStatus(status, "Leyendo hoja…");
+        Aseo.setStatus(status, "Leyendo libro…");
         const file = files[0];
         if (!workbook) {
           const buf = await file.arrayBuffer();
           workbook = XLSX.read(buf, { type: "array", cellStyles: true });
         }
-        const sheetName =
-          (body.querySelector("#sheetName") && body.querySelector("#sheetName").value) ||
-          workbook.SheetNames[0];
-        const sheet = workbook.Sheets[sheetName];
-        if (!sheet) throw new Error("No se encontró la hoja seleccionada.");
+        let names = chosenSheets();
+        if (!body.querySelector("#sheetList input")) names = [workbook.SheetNames[0]];
+        if (!names.length) throw new Error("Marca al menos una hoja.");
 
         Aseo.setStatus(status, "Cargando fuentes…");
         await ensureOfficeFonts();
 
-        const host = document.createElement("div");
-        host.className = "sheet-capture";
-        host.classList.toggle("no-grid", !body.querySelector("#sheetGrid")?.checked);
-        host.innerHTML = sheetToSizedHtml(sheet);
-        document.body.appendChild(host);
+        const { jsPDF } = jspdf;
+        const orientSel = body.querySelector("#sheetOrient")?.value || "auto";
+        const wantHeader = !!body.querySelector("#sheetHeader")?.checked;
+        const grid = !!body.querySelector("#sheetGrid")?.checked;
+        let pdf = null;
+        const empty = [];
 
-        try {
-          Aseo.setStatus(status, "Generando PDF…");
-          await waitForImages(host);
-          const table = host.querySelector("table");
-          if (!table || !table.rows.length) throw new Error("La hoja está vacía.");
-          const tableW = table.offsetWidth;
-          const tableH = table.offsetHeight;
-          const hostTop = table.getBoundingClientRect().top;
-          const rowBottoms = [...table.rows].map((r) => r.getBoundingClientRect().bottom - hostTop);
-          const firstRowH = rowBottoms[0];
-
-          const canvas = await html2canvas(table, {
-            scale: 2,
-            backgroundColor: "#ffffff",
-            logging: false,
-            windowWidth: tableW + 40,
-            windowHeight: tableH + 40,
-          });
-          const k = canvas.width / tableW;
-
-          // Tamaño de página: A4 con márgenes normales de Excel (~1,8 / 1,9 cm).
-          const A4 = [595.28, 841.89];
-          const margins = { top: 54, bottom: 54, left: 51, right: 51 };
-          const orientSel = body.querySelector("#sheetOrient")?.value || "auto";
-          const naturalW = tableW * PX_TO_PT; // tamaño al 100 %
-          const portraitUsable = A4[0] - margins.left - margins.right;
-          const landscape =
-            orientSel === "landscape" || (orientSel === "auto" && naturalW > portraitUsable);
-          const [pageW, pageH] = landscape ? [A4[1], A4[0]] : A4;
-          const usableW = pageW - margins.left - margins.right;
-          const usableH = pageH - margins.top - margins.bottom;
-          // Al 100 % como Excel; solo se reduce si no caben todas las columnas.
-          const ptPerCssPx = Math.min(PX_TO_PT, usableW / tableW);
-          const ptPerCanvasPx = ptPerCssPx / k;
-
-          const repeatHeader = body.querySelector("#sheetHeader")?.checked && table.rows.length > 1;
-          const headerPx = repeatHeader ? firstRowH * k : 0;
-          const header = repeatHeader ? cropCanvas(canvas, 0, headerPx) : null;
-
-          const windowFirst = usableH / ptPerCanvasPx;
-          const windowNext = windowFirst - headerPx;
-          const cuts = rowBottoms.map((b) => b * k);
-          const first = computeSlices(canvas.height, windowFirst, cuts, 0.2)[0];
-          const rest = computeSlices(
-            canvas.height - first[1],
-            windowNext,
-            cuts.map((c) => c - first[1]),
-            0.2
-          ).map(([a, b]) => [a + first[1], b + first[1]]);
-
-          const { jsPDF } = jspdf;
-          const pdf = new jsPDF({ unit: "pt", format: "a4", orientation: landscape ? "landscape" : "portrait" });
-          [first, ...rest].forEach(([y0, y1], idx) => {
-            if (y1 - y0 < 2) return;
-            if (idx > 0) pdf.addPage("a4", landscape ? "landscape" : "portrait");
-            let y = margins.top;
-            if (idx > 0 && header) {
-              pdf.addImage(header.toDataURL("image/png"), "PNG", margins.left, y, header.width * ptPerCanvasPx, header.height * ptPerCanvasPx);
-              y += header.height * ptPerCanvasPx;
+        for (let s = 0; s < names.length; s++) {
+          const sheetName = names[s];
+          const sheet = workbook.Sheets[sheetName];
+          Aseo.setStatus(status, `Hoja ${s + 1}/${names.length}: “${sheetName}”…`);
+          if (!sheet || !sheet["!ref"]) {
+            empty.push(sheetName);
+            continue;
+          }
+          const host = document.createElement("div");
+          host.className = "sheet-capture";
+          host.classList.toggle("no-grid", !grid);
+          host.innerHTML = sheetToSizedHtml(sheet);
+          document.body.appendChild(host);
+          try {
+            await waitForImages(host);
+            const table = host.querySelector("table");
+            if (!table || !table.rows.length) {
+              empty.push(sheetName);
+              continue;
             }
-            const slice = cropCanvas(canvas, y0, y1);
-            pdf.addImage(slice.toDataURL("image/png"), "PNG", margins.left, y, slice.width * ptPerCanvasPx, slice.height * ptPerCanvasPx);
-          });
+            const tableW = table.offsetWidth;
+            const tableH = table.offsetHeight;
+            const hostTop = table.getBoundingClientRect().top;
+            const rowBottoms = [...table.rows].map((r) => r.getBoundingClientRect().bottom - hostTop);
+            const firstRowH = rowBottoms[0];
 
-          pdf.save(`${Aseo.baseName(file.name)}-${sheetName}.pdf`);
-        } finally {
-          host.remove();
+            const canvas = await html2canvas(table, {
+              scale: 2,
+              backgroundColor: "#ffffff",
+              logging: false,
+              windowWidth: tableW + 40,
+              windowHeight: tableH + 40,
+            });
+            const k = canvas.width / tableW;
+
+            // A4 con márgenes normales de Excel (~1,8 / 1,9 cm).
+            const A4 = [595.28, 841.89];
+            const margins = { top: 54, bottom: 54, left: 51, right: 51 };
+            const naturalW = tableW * PX_TO_PT; // tamaño al 100 %
+            const portraitUsable = A4[0] - margins.left - margins.right;
+            const landscape =
+              orientSel === "landscape" || (orientSel === "auto" && naturalW > portraitUsable);
+            const orientation = landscape ? "landscape" : "portrait";
+            const [pageW, pageH] = landscape ? [A4[1], A4[0]] : A4;
+            const usableW = pageW - margins.left - margins.right;
+            const usableH = pageH - margins.top - margins.bottom;
+            // Al 100 % como Excel; solo se reduce si no caben todas las columnas.
+            const ptPerCssPx = Math.min(PX_TO_PT, usableW / tableW);
+            const ptPerCanvasPx = ptPerCssPx / k;
+
+            const repeatHeader = wantHeader && table.rows.length > 1;
+            const headerPx = repeatHeader ? firstRowH * k : 0;
+            const header = repeatHeader ? cropCanvas(canvas, 0, headerPx) : null;
+
+            const windowFirst = usableH / ptPerCanvasPx;
+            const windowNext = windowFirst - headerPx;
+            const cuts = rowBottoms.map((b) => b * k);
+            const first = computeSlices(canvas.height, windowFirst, cuts, 0.2)[0];
+            const rest = computeSlices(
+              canvas.height - first[1],
+              windowNext,
+              cuts.map((c) => c - first[1]),
+              0.2
+            ).map(([a, b]) => [a + first[1], b + first[1]]);
+
+            [first, ...rest].forEach(([y0, y1], idx) => {
+              if (y1 - y0 < 2) return;
+              // Cada hoja empieza en una página nueva del mismo PDF.
+              if (!pdf) pdf = new jsPDF({ unit: "pt", format: "a4", orientation });
+              else pdf.addPage("a4", orientation);
+              let y = margins.top;
+              if (idx > 0 && header) {
+                pdf.addImage(header.toDataURL("image/png"), "PNG", margins.left, y, header.width * ptPerCanvasPx, header.height * ptPerCanvasPx);
+                y += header.height * ptPerCanvasPx;
+              }
+              const slice = cropCanvas(canvas, y0, y1);
+              pdf.addImage(slice.toDataURL("image/png"), "PNG", margins.left, y, slice.width * ptPerCanvasPx, slice.height * ptPerCanvasPx);
+            });
+          } finally {
+            host.remove();
+          }
         }
-        Aseo.setStatus(status, `PDF de la hoja “${sheetName}” descargado.`);
+
+        if (!pdf) throw new Error(names.length === 1 ? "La hoja está vacía." : "Las hojas marcadas están vacías.");
+        const outName =
+          names.length === 1 ? `${Aseo.baseName(file.name)}-${names[0]}.pdf` : `${Aseo.baseName(file.name)}.pdf`;
+        pdf.save(outName);
+        const done = names.length - empty.length;
+        let msg =
+          names.length === 1
+            ? `PDF de la hoja “${names[0]}” descargado.`
+            : `PDF descargado con ${done} hoja${done === 1 ? "" : "s"} (${pdf.getNumberOfPages()} páginas).`;
+        if (empty.length && names.length > 1) msg += ` Sin contenido, no incluidas: ${empty.join(", ")}.`;
+        Aseo.setStatus(status, msg);
       },
+    });
+
+    body.querySelector("#sheetAll")?.addEventListener("click", () => {
+      body.querySelectorAll("#sheetList input[type=checkbox]").forEach((c) => (c.checked = true));
+      refreshSheetCount();
+    });
+    body.querySelector("#sheetNone")?.addEventListener("click", () => {
+      body.querySelectorAll("#sheetList input[type=checkbox]").forEach((c) => (c.checked = false));
+      refreshSheetCount();
     });
   };
 

@@ -411,7 +411,7 @@ window.Aseo = window.Aseo || {};
       id: "excel-a-pdf",
       name: "Excel a PDF",
       category: "Convertir",
-      desc: "Pasa una hoja de Excel/CSV a PDF paginado.",
+      desc: "Pasa una o varias hojas de Excel/CSV a un solo PDF paginado.",
       icon: "▦",
     },
     {

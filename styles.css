@@ -1884,3 +1884,45 @@ main {
 .pw-modal .actions {
   margin: 0;
 }
+
+/* ——— Excel a PDF: elegir hojas ——— */
+.sheet-pick {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.sheet-list {
+  display: grid;
+  gap: 0.15rem;
+  max-height: 11rem;
+  overflow-y: auto;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--line);
+  background: #fff;
+}
+
+.sheet-list .help {
+  margin: 0;
+}
+
+.sheet-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.2rem 0;
+  color: var(--ink);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.sheet-pick-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.sheet-pick-actions small {
+  margin-left: auto;
+  color: var(--muted);
+}
