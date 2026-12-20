@@ -629,7 +629,7 @@ window.AseoTools = window.AseoTools || {};
         setStatus("Firmando…");
         els.exportBtn.disabled = true;
         const { PDFDocument } = PDFLib;
-        const doc = await PDFDocument.load(state.pdfBytes);
+        const doc = await Aseo.loadPdf(state.pdfBytes);
         const embedded = await doc.embedPng(state.sigBytes);
         const pages = doc.getPages();
         state.placements.forEach((p) => {
@@ -1241,7 +1241,7 @@ window.AseoTools = window.AseoTools || {};
         setStatus("Aplicando…");
         els.exportBtn.disabled = true;
         const { PDFDocument, StandardFonts, rgb, degrees } = PDFLib;
-        const doc = await PDFDocument.load(state.pdfBytes);
+        const doc = await Aseo.loadPdf(state.pdfBytes);
         const font = await doc.embedFont(StandardFonts.HelveticaBold);
         const fontReg = await doc.embedFont(StandardFonts.Helvetica);
         const pages = doc.getPages();
@@ -1664,7 +1664,7 @@ window.AseoTools = window.AseoTools || {};
         els.exportBtn.disabled = true;
         const { PDFDocument } = PDFLib;
         const out = await PDFDocument.create();
-        const srcForCopy = await PDFDocument.load(state.pdfBytes);
+        const srcForCopy = await Aseo.loadPdf(state.pdfBytes);
 
         for (let i = 0; i < state.pageCount; i++) {
           Aseo.setStatus(els.status, `Procesando página ${i + 1}/${state.pageCount}…`);

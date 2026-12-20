@@ -25,6 +25,31 @@ window.Aseo = window.Aseo || {};
     Aseo.downloadBlob(new Blob([bytes], { type: type || "application/octet-stream" }), filename);
   };
 
+  /**
+   * Load a PDF for editing. PDFs "protected" with only an owner password
+   * (they open without asking for one) are decrypted with the empty user
+   * password, so the edited output is a normal, readable PDF.
+   */
+  Aseo.loadPdf = async function (bytes) {
+    const { PDFDocument } = PDFLib;
+    const data = bytes.slice ? bytes.slice() : bytes;
+    const probe = await PDFDocument.load(data, { ignoreEncryption: true });
+    if (!probe.isEncrypted) return probe;
+    try {
+      const src = await PDFDocument.load(bytes.slice ? bytes.slice() : bytes, { password: "" });
+      // Copy into a fresh document so the saved file is not re-encrypted.
+      const out = await PDFDocument.create();
+      const pages = await out.copyPages(src, src.getPageIndices());
+      pages.forEach((p) => out.addPage(p));
+      return out;
+    } catch (err) {
+      console.error(err);
+      throw new Error(
+        "Este PDF está protegido con contraseña. Desbloquéalo primero con la herramienta de contraseña."
+      );
+    }
+  };
+
   Aseo.baseName = function (name) {
     return (name || "archivo").replace(/\.[^.]+$/, "");
   };
