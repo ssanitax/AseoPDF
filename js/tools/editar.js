@@ -10,6 +10,49 @@ window.AseoTools = window.AseoTools || {};
     return /\.pdf$/i.test(f.name) || f.type === "application/pdf";
   }
 
+  /**
+   * Form "image" buttons and signature fields (e.g. "adjuntar imagen o firma")
+   * are drawn by viewers ON TOP of the page, often with a white background,
+   * which hides a signature stamped underneath. Hide the ones it overlaps.
+   * Text fields and checkboxes are left alone.
+   */
+  function hideCoveringFormFields(doc, page, box) {
+    const { PDFName, PDFNumber, PDFArray, PDFDict } = PDFLib;
+    const annots = page.node.lookup(PDFName.of("Annots"));
+    if (!(annots instanceof PDFArray)) return;
+    const inherited = (dict, key) => {
+      let d = dict;
+      for (let i = 0; d instanceof PDFDict && i < 20; i++) {
+        const v = d.lookup(PDFName.of(key));
+        if (v !== undefined) return v;
+        d = d.lookup(PDFName.of("Parent"));
+      }
+      return undefined;
+    };
+    for (let i = 0; i < annots.size(); i++) {
+      const a = annots.lookup(i);
+      if (!(a instanceof PDFDict)) continue;
+      if (String(a.lookup(PDFName.of("Subtype"))) !== "/Widget") continue;
+      const ft = String(inherited(a, "FT"));
+      const ff = inherited(a, "Ff");
+      const flags = ff instanceof PDFNumber ? ff.asNumber() : 0;
+      const isPushButton = ft === "/Btn" && (flags & (1 << 16)) !== 0;
+      if (!(ft === "/Sig" || isPushButton)) continue;
+      const rect = a.lookup(PDFName.of("Rect"));
+      if (!(rect instanceof PDFArray) || rect.size() < 4) continue;
+      const [rx1, ry1, rx2, ry2] = [0, 1, 2, 3].map((k) => rect.lookup(k).asNumber());
+      const overlaps =
+        Math.min(rx1, rx2) < box.x2 &&
+        Math.max(rx1, rx2) > box.x1 &&
+        Math.min(ry1, ry2) < box.y2 &&
+        Math.max(ry1, ry2) > box.y1;
+      if (!overlaps) continue;
+      const f = a.lookup(PDFName.of("F"));
+      const current = f instanceof PDFNumber ? f.asNumber() : 0;
+      a.set(PDFName.of("F"), PDFNumber.of(current | 2)); // Hidden
+    }
+  }
+
   async function loadPdfJs(bytes, password) {
     const opts = { data: bytes.slice() };
     if (password != null && password !== undefined) opts.password = password;
@@ -648,6 +691,19 @@ window.AseoTools = window.AseoTools || {};
             width: p.width,
             height: p.height,
             rotate: PDFLib.degrees(rot),
+          });
+          // Bounding box of the signature in PDF space.
+          const corners = [
+            [p.x, p.y],
+            [p.x + p.width, p.y],
+            [p.x, p.y + p.height],
+            [p.x + p.width, p.y + p.height],
+          ].map(([u, v]) => vp.convertToPdfPoint(u, vp.height - v));
+          hideCoveringFormFields(doc, page, {
+            x1: Math.min(...corners.map((c) => c[0])),
+            y1: Math.min(...corners.map((c) => c[1])),
+            x2: Math.max(...corners.map((c) => c[0])),
+            y2: Math.max(...corners.map((c) => c[1])),
           });
         }
         const out = await doc.save();
