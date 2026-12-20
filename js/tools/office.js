@@ -6,7 +6,7 @@ window.AseoTools = window.AseoTools || {};
   const Aseo = window.Aseo;
   const simpleDropUI = Aseo.simpleDropUI;
 
-  function htmlCanvasToPagedPdf(canvas, margins) {
+  function htmlCanvasToPagedPdf(canvas, margins, cutsPx) {
     const { jsPDF } = jspdf;
     const pdf = new jsPDF({ unit: "pt", format: "a4" });
     const pageW = pdf.internal.pageSize.getWidth();
@@ -19,37 +19,195 @@ window.AseoTools = window.AseoTools || {};
     const usableH = pageH - marginTop - marginBottom;
     const pxPerPt = canvas.width / usableW;
     const pageSlicePx = Math.max(1, Math.floor(usableH * pxPerPt));
+    // cutsPx: bordes seguros (px del canvas) para no partir líneas ni filas.
+    const k = cutsPx && cutsPx.scale ? cutsPx.scale : 1;
+    const slices = sliceOnBlankRows(canvas, 0, canvas.height, pageSlicePx, (cutsPx && cutsPx.points) || [], k, (cutsPx && cutsPx.keeps) || []);
 
-    let srcY = 0;
-    let pageIndex = 0;
-    while (srcY < canvas.height) {
-      const sliceH = Math.min(pageSlicePx, canvas.height - srcY);
-      const pageCanvas = document.createElement("canvas");
-      pageCanvas.width = canvas.width;
-      pageCanvas.height = sliceH;
-      const ctx = pageCanvas.getContext("2d");
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-      ctx.drawImage(
-        canvas,
-        0,
-        srcY,
-        canvas.width,
-        sliceH,
-        0,
-        0,
-        canvas.width,
-        sliceH
-      );
-      const imgData = pageCanvas.toDataURL("image/jpeg", 0.93);
-      const drawH = sliceH / pxPerPt;
+    slices.forEach(([y0, y1], pageIndex) => {
+      const pageCanvas = cropCanvas(canvas, y0, y1);
       if (pageIndex > 0) pdf.addPage();
-      pdf.addImage(imgData, "JPEG", marginLeft, marginTop, usableW, drawH);
-      srcY += pageSlicePx;
-      pageIndex += 1;
-    }
+      pdf.addImage(pageCanvas.toDataURL("image/jpeg", 0.93), "JPEG", marginLeft, marginTop, usableW, pageCanvas.height / pxPerPt);
+    });
     return pdf;
   }
+
+  /* ——— Fuentes de Office → equivalentes libres con las mismas medidas ———
+   * Si el ordenador tiene la fuente original (local) se usa esa; si no, se
+   * descarga la equivalente métrica (Carlito = Calibri, Caladea = Cambria,
+   * Arimo = Arial, Tinos = Times New Roman, Cousine = Courier New). Así las
+   * líneas se cortan igual que en Word y el documento no se descuadra. */
+  const FONT_CDN = "https://cdn.jsdelivr.net/fontsource/fonts";
+  const OFFICE_FONTS = [
+    { names: ["Calibri", "Calibri Light", "Aptos", "Carlito"], free: "carlito" },
+    { names: ["Cambria", "Caladea"], free: "caladea" },
+    { names: ["Arial", "Helvetica", "Liberation Sans", "Arimo"], free: "arimo" },
+    { names: ["Times New Roman", "Times", "Liberation Serif", "Tinos"], free: "tinos" },
+    { names: ["Courier New", "Courier", "Liberation Mono", "Cousine"], free: "cousine" },
+  ];
+  let officeFontsReady = null;
+
+  function ensureOfficeFonts() {
+    if (officeFontsReady) return officeFontsReady;
+    const rules = [];
+    OFFICE_FONTS.forEach(({ names, free }) => {
+      names.forEach((name) => {
+        [
+          ["400", "normal"],
+          ["700", "normal"],
+          ["400", "italic"],
+          ["700", "italic"],
+        ].forEach(([weight, style]) => {
+          rules.push(`@font-face{font-family:"${name}";font-weight:${weight};font-style:${style};font-display:block;` +
+            `src:local("${name}${weight === "700" ? " Bold" : ""}${style === "italic" ? " Italic" : ""}"),` +
+            `url("${FONT_CDN}/${free}@latest/latin-${weight}-${style}.woff2") format("woff2");}`);
+        });
+      });
+    });
+    const style = document.createElement("style");
+    style.id = "aseo-office-fonts";
+    style.textContent = rules.join("\n");
+    document.head.appendChild(style);
+    officeFontsReady = Promise.all(
+      OFFICE_FONTS.flatMap(({ names }) =>
+        ["400 12px", "700 12px", "italic 400 12px", "italic 700 12px"].map((spec) =>
+          document.fonts.load(`${spec} "${names[0]}"`).catch(() => null)
+        )
+      )
+    ).then(() => document.fonts.ready);
+    return officeFontsReady;
+  }
+
+  /**
+   * Decide dónde cortar un contenido alto en páginas sin partir líneas ni
+   * filas: corta en el último "borde seguro" que quepa en la página.
+   * Todas las medidas en px del canvas.
+   */
+  function computeSlices(totalPx, windowPx, boundaries, minFill = 0.4) {
+    const sorted = [...new Set(boundaries.map((b) => Math.round(b)))].sort((a, b) => a - b);
+    const slices = [];
+    let start = 0;
+    let guard = 0;
+    while (start < totalPx - 1 && guard++ < 10000) {
+      const limit = start + windowPx;
+      if (limit >= totalPx) {
+        slices.push([start, totalPx]);
+        break;
+      }
+      let cut = limit;
+      for (let i = sorted.length - 1; i >= 0; i--) {
+        const b = sorted[i];
+        if (b <= limit && b > start + windowPx * minFill) {
+          cut = b;
+          break;
+        }
+        if (b <= start) break;
+      }
+      slices.push([start, cut]);
+      start = cut;
+    }
+    return slices;
+  }
+
+  /** Bordes inferiores (px CSS, relativos a root) de líneas de texto, filas, imágenes… */
+  function safeCutPoints(root) {
+    const top = root.getBoundingClientRect().top;
+    const points = [];
+    root.querySelectorAll("tr, li, img, table, h1, h2, h3, h4, h5, h6, hr").forEach((el) => {
+      points.push(el.getBoundingClientRect().bottom - top);
+    });
+    // Final de cada línea dentro de los párrafos.
+    const range = document.createRange();
+    root.querySelectorAll("p").forEach((p) => {
+      if (p.closest("tr")) return; // dentro de tablas manda la fila
+      range.selectNodeContents(p);
+      for (const r of range.getClientRects()) points.push(r.bottom - top);
+      points.push(p.getBoundingClientRect().bottom - top);
+    });
+    return points;
+  }
+
+  /**
+   * Ajusta un corte a la fila de píxeles en blanco más cercana (buscando
+   * hacia arriba), para no partir nunca una línea de texto aunque las
+   * medidas del DOM y la captura difieran en unos píxeles.
+   */
+  function snapToBlankRow(canvas, y, maxUp, minY) {
+    const yi = Math.round(y);
+    const from = Math.max(Math.round(minY) + 1, yi - Math.round(maxUp));
+    if (yi <= from) return y;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const band = ctx.getImageData(0, from, canvas.width, yi - from + 1).data;
+    const rowLen = canvas.width * 4;
+    for (let row = yi - from; row >= 0; row--) {
+      let blank = true;
+      const base = row * rowLen;
+      for (let i = base; i < base + rowLen; i += 4) {
+        if (band[i] < 235 || band[i + 1] < 235 || band[i + 2] < 235) {
+          blank = false;
+          break;
+        }
+      }
+      if (blank) return from + row;
+    }
+    return y;
+  }
+
+  /**
+   * Zonas que no se deben partir (px CSS relativos a root): cada título junto
+   * con la primera línea de lo que le sigue, para no dejar títulos huérfanos
+   * al final de una página.
+   */
+  function keepTogetherZones(root) {
+    const top = root.getBoundingClientRect().top;
+    const zones = [];
+    const range = document.createRange();
+    root.querySelectorAll("h1, h2, h3, h4, h5, h6, p[class*='eading'], p[class*='tulo'], p[class*='Title'], p[class*='title']").forEach((h) => {
+      let next = h.nextElementSibling;
+      while (next && !next.offsetHeight) next = next.nextElementSibling;
+      if (!next) return;
+      range.selectNodeContents(next);
+      const firstLine = [...range.getClientRects()].find((r) => r.height > 0);
+      const bottom = firstLine ? firstLine.bottom : next.getBoundingClientRect().top + 24;
+      zones.push([h.getBoundingClientRect().top - top, bottom - top]);
+    });
+    return zones;
+  }
+
+  /** Reparte [start,total) en trozos de como mucho `window` px, cortando en blanco. */
+  function sliceOnBlankRows(canvas, start, total, windowPx, cuts, k, keeps = []) {
+    const out = [];
+    let s = start;
+    let guard = 0;
+    while (s < total - 1 && guard++ < 10000) {
+      const [, rawEnd] = computeSlices(total - s, windowPx, cuts.map((c) => c - s))[0];
+      let e = s + rawEnd;
+      if (e < total) {
+        // Si el corte deja un título solo al final, se adelanta al título.
+        const inZone = (y) => keeps.find(([a, b]) => a < y && y < b && a > s + windowPx * 0.3);
+        let zone = inZone(e);
+        if (zone) e = zone[0] - 1;
+        e = snapToBlankRow(canvas, e, 40 * k, s + windowPx * 0.3);
+        zone = inZone(e); // el ajuste a blanco podría caer entre título y texto
+        if (zone) e = snapToBlankRow(canvas, zone[0] - 1, 40 * k, s + windowPx * 0.3);
+      }
+      out.push([s, e]);
+      s = e;
+    }
+    return out;
+  }
+
+  function cropCanvas(canvas, y0, y1) {
+    const c = document.createElement("canvas");
+    c.width = canvas.width;
+    c.height = Math.max(1, Math.round(y1 - y0));
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(canvas, 0, y0, canvas.width, c.height, 0, 0, canvas.width, c.height);
+    return c;
+  }
+
+  const PX_TO_PT = 72 / 96;
 
   async function waitForImages(root) {
     const imgs = [...root.querySelectorAll("img")];
@@ -65,28 +223,11 @@ window.AseoTools = window.AseoTools || {};
     );
   }
 
-  function canvasToPdfPage(pdf, canvas, pageIndex, pageSizePt) {
-    const pageW = pageSizePt ? pageSizePt[0] : pdf.internal.pageSize.getWidth();
-    const pageH = pageSizePt ? pageSizePt[1] : pdf.internal.pageSize.getHeight();
-    if (pageIndex > 0) {
-      if (pageSizePt) pdf.addPage(pageSizePt);
-      else pdf.addPage();
-    } else if (pageSizePt) {
-      // primera página ya creada en A4; redimensionar no es trivial en jsPDF,
-      // así que dibujamos ajustado al tamaño actual
-    }
-    const curW = pdf.internal.pageSize.getWidth();
-    const curH = pdf.internal.pageSize.getHeight();
-    const ratio = Math.min(curW / canvas.width, curH / canvas.height);
-    const drawW = canvas.width * ratio;
-    const drawH = canvas.height * ratio;
-    const x = (curW - drawW) / 2;
-    const y = (curH - drawH) / 2;
-    pdf.addImage(canvas.toDataURL("image/jpeg", 0.93), "JPEG", x, y, drawW, drawH);
-  }
 
   async function renderDomToPagedPdf(host, margins) {
     await waitForImages(host);
+    const points = safeCutPoints(host);
+    const keeps = keepTogetherZones(host);
     const canvas = await html2canvas(host, {
       scale: 2,
       backgroundColor: "#ffffff",
@@ -95,7 +236,80 @@ window.AseoTools = window.AseoTools || {};
       windowWidth: Math.max(host.scrollWidth, host.offsetWidth),
       windowHeight: Math.max(host.scrollHeight, host.offsetHeight),
     });
-    return htmlCanvasToPagedPdf(canvas, margins);
+    const k = canvas.width / host.offsetWidth;
+    return htmlCanvasToPagedPdf(canvas, margins, {
+      points: points.map((p) => p * k),
+      keeps: keeps.map(([a, b]) => [a * k, b * k]),
+      scale: k,
+    });
+  }
+
+  /**
+   * Cada <section class="docx"> de docx-preview es una página de Word con su
+   * tamaño y márgenes. Se usa ese tamaño (no siempre A4) y, si el contenido
+   * no cabe en una página, se reparte en varias cortando entre líneas en vez
+   * de encogerlo todo.
+   */
+  async function wordSectionsToPdf(sections, onProgress) {
+    const { jsPDF } = jspdf;
+    let pdf = null;
+    const addPage = (wPt, hPt) => {
+      const orientation = wPt > hPt ? "landscape" : "portrait";
+      if (!pdf) pdf = new jsPDF({ unit: "pt", format: [wPt, hPt], orientation });
+      else pdf.addPage([wPt, hPt], orientation);
+    };
+
+    for (let i = 0; i < sections.length; i++) {
+      onProgress(i, sections.length);
+      const sec = sections[i];
+      const cs = getComputedStyle(sec);
+      const widthPx = sec.offsetWidth;
+      // docx-preview pone el alto de página como min-height.
+      const pageHPx = parseFloat(cs.minHeight) || widthPx * (297 / 210);
+      const padTop = parseFloat(cs.paddingTop) || 0;
+      const padBottom = parseFloat(cs.paddingBottom) || 0;
+      const contentHPx = sec.scrollHeight;
+      const cuts = safeCutPoints(sec);
+      const keepsCss = keepTogetherZones(sec);
+
+      const scale = 2;
+      const canvas = await html2canvas(sec, {
+        scale,
+        backgroundColor: "#ffffff",
+        useCORS: true,
+        logging: false,
+        windowWidth: sec.scrollWidth,
+        windowHeight: contentHPx,
+      });
+      const k = canvas.width / widthPx; // px canvas por px CSS
+      const wPt = widthPx * PX_TO_PT;
+      const hPt = pageHPx * PX_TO_PT;
+
+      if (contentHPx <= pageHPx + 2) {
+        addPage(wPt, hPt);
+        const img = cropCanvas(canvas, 0, Math.min(canvas.height, pageHPx * k));
+        pdf.addImage(img.toDataURL("image/jpeg", 0.95), "JPEG", 0, 0, wPt, (img.height / k) * PX_TO_PT);
+        continue;
+      }
+
+      // Página desbordada: primera hoja hasta el margen inferior, las
+      // siguientes con los mismos márgenes superior e inferior.
+      const firstWindow = pageHPx - padBottom;
+      const nextWindow = pageHPx - padTop - padBottom;
+      const scaledCuts = cuts.map((c) => c * k);
+      const end = (contentHPx - padBottom) * k;
+      const keeps = keepsCss.map(([a, b]) => [a * k, b * k]);
+      const [first] = sliceOnBlankRows(canvas, 0, end, firstWindow * k, scaledCuts, k, keeps);
+      const rest = sliceOnBlankRows(canvas, first[1], end, nextWindow * k, scaledCuts, k, keeps);
+      [first, ...rest].forEach(([y0, y1], idx) => {
+        if (y1 - y0 < 2) return;
+        addPage(wPt, hPt);
+        const img = cropCanvas(canvas, y0, y1);
+        const top = idx === 0 ? 0 : padTop * PX_TO_PT;
+        pdf.addImage(img.toDataURL("image/jpeg", 0.95), "JPEG", 0, top, wPt, (img.height / k) * PX_TO_PT);
+      });
+    }
+    return pdf;
   }
 
   /* ——— Word → PDF ——— */
@@ -140,24 +354,18 @@ window.AseoTools = window.AseoTools || {};
           });
 
           await waitForImages(bodyBox);
+          Aseo.setStatus(status, "Cargando fuentes…");
+          await ensureOfficeFonts();
 
-          const { jsPDF } = jspdf;
-          const pdf = new jsPDF({ unit: "pt", format: "a4" });
           const pages = [...bodyBox.querySelectorAll("section.docx")];
 
           if (pages.length) {
-            for (let i = 0; i < pages.length; i++) {
-              Aseo.setStatus(status, `Generando página ${i + 1}/${pages.length}…`);
-              const canvas = await html2canvas(pages[i], {
-                scale: 2,
-                backgroundColor: "#ffffff",
-                useCORS: true,
-                logging: false,
-                windowWidth: pages[i].scrollWidth,
-                windowHeight: pages[i].scrollHeight,
-              });
-              canvasToPdfPage(pdf, canvas, i);
-            }
+            const pdf = await wordSectionsToPdf(pages, (i, n) =>
+              Aseo.setStatus(status, `Generando página ${i + 1}/${n}…`)
+            );
+            pdf.save(`${Aseo.baseName(files[0].name)}.pdf`);
+            Aseo.setStatus(status, "PDF descargado.");
+            return;
           } else {
             // Fallback si el documento no trae saltos de página detectables
             Aseo.setStatus(status, "Generando PDF…");
@@ -178,11 +386,7 @@ window.AseoTools = window.AseoTools || {};
             });
             fallback.save(`${Aseo.baseName(files[0].name)}.pdf`);
             Aseo.setStatus(status, "PDF descargado.");
-            return;
           }
-
-          pdf.save(`${Aseo.baseName(files[0].name)}.pdf`);
-          Aseo.setStatus(status, "PDF descargado.");
         } finally {
           host.remove();
         }
@@ -458,7 +662,7 @@ window.AseoTools = window.AseoTools || {};
       filter: (f) => /\.pdf$/i.test(f.name) || f.type === "application/pdf",
       onRun: async (files, { status }) => {
         Aseo.setStatus(status, "Leyendo PDF…");
-        const data = new Uint8Array(await files[0].arrayBuffer());
+        const data = await Aseo.readPdfFile(files[0]);
         const pdf = await pdfjsLib.getDocument({ data: data.slice() }).promise;
         const pages = [];
         let totalLines = 0;
@@ -585,6 +789,39 @@ window.AseoTools = window.AseoTools || {};
     return perSlide;
   }
 
+  /** Tabla HTML de la hoja con los anchos de columna y altos de fila de Excel. */
+  function sheetToSizedHtml(sheet) {
+    const raw = XLSX.utils.sheet_to_html(sheet, { header: "", footer: "" });
+    const doc = new DOMParser().parseFromString(raw, "text/html");
+    const table = doc.querySelector("table");
+    if (!table) return "";
+    const ref = sheet["!ref"];
+    const range = ref ? XLSX.utils.decode_range(ref) : { s: { c: 0, r: 0 }, e: { c: 0, r: 0 } };
+    const cols = sheet["!cols"] || [];
+    const rowsInfo = sheet["!rows"] || [];
+    const colgroup = doc.createElement("colgroup");
+    let totalW = 0;
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const info = cols[c] || {};
+      let w = info.wpx || (info.wch ? Math.round(info.wch * 7 + 5) : 0) || (info.width ? Math.round(info.width * 7 + 5) : 0) || 64;
+      if (info.hidden) w = 0;
+      const col = doc.createElement("col");
+      col.style.width = `${w}px`;
+      if (info.hidden) col.style.visibility = "collapse";
+      colgroup.appendChild(col);
+      totalW += w;
+    }
+    table.insertBefore(colgroup, table.firstChild);
+    table.style.width = `${totalW}px`;
+    [...table.rows].forEach((tr, i) => {
+      const info = rowsInfo[range.s.r + i] || {};
+      const h = info.hpx || (info.hpt ? info.hpt * (96 / 72) : 0);
+      if (info.hidden) tr.style.display = "none";
+      else if (h) tr.style.height = `${h}px`;
+    });
+    return table.outerHTML;
+  }
+
   /* ——— Excel → PDF ——— */
   window.AseoTools["excel-a-pdf"] = async function (body) {
     let workbook = null;
@@ -606,7 +843,9 @@ window.AseoTools = window.AseoTools || {};
             <option value="portrait">Vertical</option>
             <option value="landscape">Horizontal</option>
           </select>
-        </label>`,
+        </label>
+        <label class="opt-row check-row"><input type="checkbox" id="sheetHeader" checked /><span>Repetir la primera fila en cada página</span></label>
+        <label class="opt-row check-row"><input type="checkbox" id="sheetGrid" checked /><span>Mostrar cuadrícula</span></label>`,
       onFilesChange: async (files) => {
         const sel = body.querySelector("#sheetName");
         if (!sel) return;
@@ -618,7 +857,7 @@ window.AseoTools = window.AseoTools || {};
         }
         try {
           const buf = await files[0].arrayBuffer();
-          workbook = XLSX.read(buf, { type: "array" });
+          workbook = XLSX.read(buf, { type: "array", cellStyles: true });
           workbook.SheetNames.forEach((name, idx) => {
             const opt = document.createElement("option");
             opt.value = name;
@@ -636,7 +875,7 @@ window.AseoTools = window.AseoTools || {};
         const file = files[0];
         if (!workbook) {
           const buf = await file.arrayBuffer();
-          workbook = XLSX.read(buf, { type: "array" });
+          workbook = XLSX.read(buf, { type: "array", cellStyles: true });
         }
         const sheetName =
           (body.querySelector("#sheetName") && body.querySelector("#sheetName").value) ||
@@ -644,68 +883,83 @@ window.AseoTools = window.AseoTools || {};
         const sheet = workbook.Sheets[sheetName];
         if (!sheet) throw new Error("No se encontró la hoja seleccionada.");
 
-        const html = XLSX.utils.sheet_to_html(sheet);
+        Aseo.setStatus(status, "Cargando fuentes…");
+        await ensureOfficeFonts();
+
         const host = document.createElement("div");
-        host.className = "html-capture sheet-capture";
-        host.innerHTML = `<h2 class="sheet-title">${sheetName}</h2>${html}`;
+        host.className = "sheet-capture";
+        host.classList.toggle("no-grid", !body.querySelector("#sheetGrid")?.checked);
+        host.innerHTML = sheetToSizedHtml(sheet);
         document.body.appendChild(host);
 
-        Aseo.setStatus(status, "Generando PDF…");
-        await waitForImages(host);
-        const canvas = await html2canvas(host, {
-          scale: 2,
-          backgroundColor: "#ffffff",
-          logging: false,
-          windowWidth: host.scrollWidth,
-          windowHeight: host.scrollHeight,
-        });
-        host.remove();
+        try {
+          Aseo.setStatus(status, "Generando PDF…");
+          await waitForImages(host);
+          const table = host.querySelector("table");
+          if (!table || !table.rows.length) throw new Error("La hoja está vacía.");
+          const tableW = table.offsetWidth;
+          const tableH = table.offsetHeight;
+          const hostTop = table.getBoundingClientRect().top;
+          const rowBottoms = [...table.rows].map((r) => r.getBoundingClientRect().bottom - hostTop);
+          const firstRowH = rowBottoms[0];
 
-        const orientSel = body.querySelector("#sheetOrient")?.value || "auto";
-        const landscape =
-          orientSel === "landscape" ||
-          (orientSel === "auto" && canvas.width > canvas.height * 1.05);
+          const canvas = await html2canvas(table, {
+            scale: 2,
+            backgroundColor: "#ffffff",
+            logging: false,
+            windowWidth: tableW + 40,
+            windowHeight: tableH + 40,
+          });
+          const k = canvas.width / tableW;
 
-        // Recortar por páginas con márgenes (reutiliza lógica en pt A4)
-        const margins = { top: 36, bottom: 36, left: 36, right: 36 };
-        const { jsPDF } = jspdf;
-        const pdf = new jsPDF({
-          unit: "pt",
-          format: "a4",
-          orientation: landscape ? "landscape" : "portrait",
-        });
-        const pageW = pdf.internal.pageSize.getWidth();
-        const pageH = pdf.internal.pageSize.getHeight();
-        const usableW = pageW - margins.left - margins.right;
-        const usableH = pageH - margins.top - margins.bottom;
-        const pxPerPt = canvas.width / usableW;
-        const pageSlicePx = Math.max(1, Math.floor(usableH * pxPerPt));
+          // Tamaño de página: A4 con márgenes normales de Excel (~1,8 / 1,9 cm).
+          const A4 = [595.28, 841.89];
+          const margins = { top: 54, bottom: 54, left: 51, right: 51 };
+          const orientSel = body.querySelector("#sheetOrient")?.value || "auto";
+          const naturalW = tableW * PX_TO_PT; // tamaño al 100 %
+          const portraitUsable = A4[0] - margins.left - margins.right;
+          const landscape =
+            orientSel === "landscape" || (orientSel === "auto" && naturalW > portraitUsable);
+          const [pageW, pageH] = landscape ? [A4[1], A4[0]] : A4;
+          const usableW = pageW - margins.left - margins.right;
+          const usableH = pageH - margins.top - margins.bottom;
+          // Al 100 % como Excel; solo se reduce si no caben todas las columnas.
+          const ptPerCssPx = Math.min(PX_TO_PT, usableW / tableW);
+          const ptPerCanvasPx = ptPerCssPx / k;
 
-        let srcY = 0;
-        let pageIndex = 0;
-        while (srcY < canvas.height) {
-          const sliceH = Math.min(pageSlicePx, canvas.height - srcY);
-          const pageCanvas = document.createElement("canvas");
-          pageCanvas.width = canvas.width;
-          pageCanvas.height = sliceH;
-          const ctx = pageCanvas.getContext("2d");
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-          ctx.drawImage(canvas, 0, srcY, canvas.width, sliceH, 0, 0, canvas.width, sliceH);
-          if (pageIndex > 0) pdf.addPage();
-          pdf.addImage(
-            pageCanvas.toDataURL("image/jpeg", 0.92),
-            "JPEG",
-            margins.left,
-            margins.top,
-            usableW,
-            sliceH / pxPerPt
-          );
-          srcY += pageSlicePx;
-          pageIndex += 1;
+          const repeatHeader = body.querySelector("#sheetHeader")?.checked && table.rows.length > 1;
+          const headerPx = repeatHeader ? firstRowH * k : 0;
+          const header = repeatHeader ? cropCanvas(canvas, 0, headerPx) : null;
+
+          const windowFirst = usableH / ptPerCanvasPx;
+          const windowNext = windowFirst - headerPx;
+          const cuts = rowBottoms.map((b) => b * k);
+          const first = computeSlices(canvas.height, windowFirst, cuts, 0.2)[0];
+          const rest = computeSlices(
+            canvas.height - first[1],
+            windowNext,
+            cuts.map((c) => c - first[1]),
+            0.2
+          ).map(([a, b]) => [a + first[1], b + first[1]]);
+
+          const { jsPDF } = jspdf;
+          const pdf = new jsPDF({ unit: "pt", format: "a4", orientation: landscape ? "landscape" : "portrait" });
+          [first, ...rest].forEach(([y0, y1], idx) => {
+            if (y1 - y0 < 2) return;
+            if (idx > 0) pdf.addPage("a4", landscape ? "landscape" : "portrait");
+            let y = margins.top;
+            if (idx > 0 && header) {
+              pdf.addImage(header.toDataURL("image/png"), "PNG", margins.left, y, header.width * ptPerCanvasPx, header.height * ptPerCanvasPx);
+              y += header.height * ptPerCanvasPx;
+            }
+            const slice = cropCanvas(canvas, y0, y1);
+            pdf.addImage(slice.toDataURL("image/png"), "PNG", margins.left, y, slice.width * ptPerCanvasPx, slice.height * ptPerCanvasPx);
+          });
+
+          pdf.save(`${Aseo.baseName(file.name)}-${sheetName}.pdf`);
+        } finally {
+          host.remove();
         }
-
-        pdf.save(`${Aseo.baseName(file.name)}-${sheetName}.pdf`);
         Aseo.setStatus(status, `PDF de la hoja “${sheetName}” descargado.`);
       },
     });
@@ -729,7 +983,7 @@ window.AseoTools = window.AseoTools || {};
         </label>`,
       onRun: async (files, { status }) => {
         Aseo.setStatus(status, "Extrayendo…");
-        const data = new Uint8Array(await files[0].arrayBuffer());
+        const data = await Aseo.readPdfFile(files[0]);
         const pdf = await pdfjsLib.getDocument({ data: data.slice() }).promise;
         const mode = body.querySelector("#excelMode")?.value || "table";
         const wb = XLSX.utils.book_new();
@@ -778,10 +1032,86 @@ window.AseoTools = window.AseoTools || {};
     });
   };
 
+  const loadedScripts = {};
+  function loadScriptOnce(src) {
+    if (!loadedScripts[src]) {
+      loadedScripts[src] = new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = src;
+        s.onload = resolve;
+        s.onerror = () => {
+          delete loadedScripts[src];
+          reject(new Error("No se pudo cargar una librería necesaria. Revisa tu conexión."));
+        };
+        document.head.appendChild(s);
+      });
+    }
+    return loadedScripts[src];
+  }
+
+  // pptx-preview (gratis para uso personal y comercial). Pesa ~1,3 MB, así
+  // que solo se descarga al usar esta herramienta.
+  const PPTX_PREVIEW_URL = "https://cdn.jsdelivr.net/npm/pptx-preview@1.0.7/dist/pptx-preview.umd.js";
+
+  /** Devuelve un jsPDF con una página por diapositiva, o null si no pudo. */
+  async function pptxSlidesToPdf(fileBuf, zip, onProgress) {
+    await Promise.all([loadScriptOnce(PPTX_PREVIEW_URL), ensureOfficeFonts()]);
+    if (!window.pptxPreview || typeof pptxPreview.init !== "function") return null;
+
+    // Tamaño de diapositiva (EMU → pt) desde presentation.xml.
+    let cx = 12192000;
+    let cy = 6858000;
+    const presFile = zip.file("ppt/presentation.xml");
+    if (presFile) {
+      const m = (await presFile.async("string")).match(/<p:sldSz[^>]*\bcx="(\d+)"[^>]*\bcy="(\d+)"/);
+      if (m) {
+        cx = Number(m[1]);
+        cy = Number(m[2]);
+      }
+    }
+    const renderW = 1280;
+    const renderH = Math.round((renderW * cy) / cx);
+    const wPt = cx / 12700;
+    const hPt = cy / 12700;
+
+    const host = document.createElement("div");
+    host.className = "pptx-render-host";
+    host.style.width = `${renderW}px`;
+    document.body.appendChild(host);
+    try {
+      const viewer = pptxPreview.init(host, { width: renderW, height: renderH, mode: "list" });
+      await viewer.preview(fileBuf.slice(0));
+      const slides = [...host.querySelectorAll(".pptx-preview-slide-wrapper")];
+      if (!slides.length) return null;
+      await waitForImages(host);
+
+      const { jsPDF } = jspdf;
+      const pdf = new jsPDF({ unit: "pt", format: [wPt, hPt], orientation: wPt > hPt ? "landscape" : "portrait" });
+      for (let i = 0; i < slides.length; i++) {
+        onProgress(i, slides.length);
+        const canvas = await html2canvas(slides[i], {
+          scale: 1.5,
+          backgroundColor: "#ffffff",
+          useCORS: true,
+          logging: false,
+          width: renderW,
+          height: renderH,
+          windowWidth: renderW,
+          windowHeight: renderH,
+        });
+        if (i > 0) pdf.addPage([wPt, hPt], wPt > hPt ? "landscape" : "portrait");
+        pdf.addImage(canvas.toDataURL("image/jpeg", 0.92), "JPEG", 0, 0, wPt, hPt);
+      }
+      return pdf;
+    } finally {
+      host.remove();
+    }
+  }
+
   /* ——— PowerPoint → PDF ——— */
   window.AseoTools["ppt-a-pdf"] = async function (body) {
     simpleDropUI(body, {
-      lede: "Convierte un .pptx a PDF (diapositivas en orden; mejor con fotos/capturas).",
+      lede: "Convierte un .pptx a PDF: una página por diapositiva, con textos, formas, tablas y fondos.",
       browse: "Elegir PowerPoint",
       runLabel: "Convertir a PDF",
       accept: ".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -789,7 +1119,25 @@ window.AseoTools = window.AseoTools || {};
       filter: (f) => /\.pptx$/i.test(f.name),
       onRun: async (files, { status }) => {
         Aseo.setStatus(status, "Leyendo presentación…");
-        const zip = await JSZip.loadAsync(await files[0].arrayBuffer());
+        const fileBuf = await files[0].arrayBuffer();
+        const zip = await JSZip.loadAsync(fileBuf);
+
+        // 1) Render real de cada diapositiva (texto, formas, tablas, fondos).
+        try {
+          const pdf = await pptxSlidesToPdf(fileBuf, zip, (i, n) =>
+            Aseo.setStatus(status, `Diapositiva ${i + 1}/${n}…`)
+          );
+          if (pdf) {
+            pdf.save(`${Aseo.baseName(files[0].name)}.pdf`);
+            Aseo.setStatus(status, "PDF descargado.");
+            return;
+          }
+        } catch (err) {
+          console.warn("Render de diapositivas falló; uso el modo de imágenes.", err);
+        }
+
+        // 2) Respaldo: la imagen más grande de cada diapositiva.
+        Aseo.setStatus(status, "Usando modo simple (imágenes de cada diapositiva)…");
         const { PDFDocument } = PDFLib;
         const doc = await PDFDocument.create();
         const slideW = 960;

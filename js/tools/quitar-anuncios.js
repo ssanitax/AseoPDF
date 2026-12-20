@@ -251,8 +251,7 @@ window.AseoTools["quitar-anuncios"] = async function (body, tool) {
     state.excluded.clear();
     state.cropPages.clear();
     state.pageSizes = [];
-    const buffer = await file.arrayBuffer();
-    state.pdfBytes = new Uint8Array(buffer);
+    state.pdfBytes = await Aseo.readPdfFile(file);
     state.fileName = file.name;
     state.pdfDoc = await pdfjsLib.getDocument({ data: state.pdfBytes.slice() }).promise;
     state.pageCount = state.pdfDoc.numPages;
@@ -351,7 +350,7 @@ window.AseoTools["quitar-anuncios"] = async function (body, tool) {
       if (!file) return;
       loadPdf(file).catch((err) => {
         console.error(err);
-        Aseo.setStatus(els.status, "No se pudo leer el PDF.", true);
+        Aseo.setStatus(els.status, err.cancelled ? err.message : "No se pudo leer el PDF.", true);
         resetApp();
       });
     },

@@ -197,7 +197,7 @@ window.AseoTools = window.AseoTools || {};
       onRun: async (files, { status }) => {
         const file = files[0];
         Aseo.setStatus(status, "Renderizando páginas…");
-        const data = new Uint8Array(await file.arrayBuffer());
+        const data = await Aseo.readPdfFile(file);
         const pdf = await pdfjsLib.getDocument({ data: data.slice() }).promise;
         const scale = Number(body.querySelector("#scale").value) || 2;
         const zip = new JSZip();

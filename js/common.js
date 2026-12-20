@@ -50,6 +50,119 @@ window.Aseo = window.Aseo || {};
     }
   };
 
+  /* ——— PDFs con contraseña ——— */
+
+  /** ¿Aparece "/Encrypt" en el archivo? (comprobación rápida, sin analizar el PDF) */
+  function mayBeEncrypted(bytes) {
+    const needle = [47, 69, 110, 99, 114, 121, 112, 116]; // "/Encrypt"
+    outer: for (let i = 0; i <= bytes.length - needle.length; i++) {
+      if (bytes[i] !== 47) continue;
+      for (let j = 1; j < needle.length; j++) if (bytes[i + j] !== needle[j]) continue outer;
+      return true;
+    }
+    return false;
+  }
+
+  /** Descifra con esa contraseña y devuelve un PDF normal (sin cifrar). */
+  async function decryptPdf(bytes, password) {
+    const { PDFDocument } = PDFLib;
+    const src = await PDFDocument.load(bytes.slice(), { password });
+    const out = await PDFDocument.create();
+    const pages = await out.copyPages(src, src.getPageIndices());
+    pages.forEach((p) => out.addPage(p));
+    return out.save();
+  }
+
+  /**
+   * Ventana para pedir la contraseña. Devuelve la contraseña, o null si se
+   * cancela. Nada sale del navegador.
+   */
+  Aseo.askPdfPassword = function (fileName, wrong) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement("div");
+      overlay.className = "pw-modal-overlay";
+      overlay.innerHTML = `
+        <form class="pw-modal" role="dialog" aria-modal="true" aria-labelledby="pwTitle">
+          <h2 id="pwTitle">PDF con contraseña</h2>
+          <p class="pw-file"></p>
+          <label class="opt-row">
+            <span>Contraseña</span>
+            <input type="password" id="pwInput" autocomplete="off" />
+          </label>
+          <label class="opt-row check-row">
+            <input type="checkbox" id="pwShow" />
+            <span>Mostrar contraseña</span>
+          </label>
+          <p class="pw-error status is-error ${wrong ? "" : "hidden"}">Contraseña incorrecta. Prueba otra vez.</p>
+          <p class="help">La contraseña no se envía a ningún sitio: el PDF se abre aquí, en tu navegador.</p>
+          <div class="actions">
+            <button type="submit" class="btn btn-primary">Abrir</button>
+            <button type="button" class="btn btn-ghost" data-cancel>Cancelar</button>
+          </div>
+        </form>`;
+      overlay.querySelector(".pw-file").textContent = `«${fileName || "Este PDF"}» pide una contraseña para abrirse.`;
+      document.body.appendChild(overlay);
+      const input = overlay.querySelector("#pwInput");
+      const previousFocus = document.activeElement;
+      const close = (value) => {
+        overlay.remove();
+        document.removeEventListener("keydown", onKey, true);
+        if (previousFocus && previousFocus.focus) previousFocus.focus();
+        resolve(value);
+      };
+      const onKey = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          close(null);
+        }
+      };
+      document.addEventListener("keydown", onKey, true);
+      overlay.querySelector("#pwShow").addEventListener("change", (e) => {
+        input.type = e.target.checked ? "text" : "password";
+      });
+      overlay.querySelector("[data-cancel]").addEventListener("click", () => close(null));
+      overlay.querySelector("form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        close(input.value);
+      });
+      setTimeout(() => input.focus(), 0);
+    });
+  };
+
+  /**
+   * Lee un PDF elegido por el usuario y lo devuelve listo para usar.
+   *  - Sin cifrar: tal cual.
+   *  - Protegido pero se abre sin contraseña: se descifra solo.
+   *  - Con contraseña de apertura: se pide (y se repite si es incorrecta).
+   * Lanza un error si el usuario cancela.
+   */
+  Aseo.readPdfFile = async function (file) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (!mayBeEncrypted(bytes)) return bytes;
+    const { PDFDocument } = PDFLib;
+    const probe = await PDFDocument.load(bytes.slice(), { ignoreEncryption: true });
+    if (!probe.isEncrypted) return bytes;
+    try {
+      return await decryptPdf(bytes, "");
+    } catch (_) {
+      /* necesita contraseña */
+    }
+    let wrong = false;
+    for (;;) {
+      const pw = await Aseo.askPdfPassword(file.name, wrong);
+      if (pw === null) {
+        const err = new Error(`No se ha abierto «${file.name}»: hace falta su contraseña.`);
+        err.cancelled = true;
+        throw err;
+      }
+      try {
+        return await decryptPdf(bytes, pw);
+      } catch (_) {
+        wrong = true;
+      }
+    }
+  };
+
   Aseo.baseName = function (name) {
     return (name || "archivo").replace(/\.[^.]+$/, "");
   };
@@ -251,6 +364,13 @@ window.Aseo = window.Aseo || {};
       category: "Editar",
       desc: "Cubre información sensible con negro (irrecuperable).",
       icon: "█",
+    },
+    {
+      id: "borrar-pdf",
+      name: "Borrar",
+      category: "Editar",
+      desc: "Borra con pincel o recuadro del color de la hoja (irrecuperable).",
+      icon: "⌫",
     },
     {
       id: "jpg-a-pdf",

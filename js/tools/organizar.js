@@ -28,7 +28,7 @@ window.AseoTools = window.AseoTools || {};
         const file = files[0];
         const scale = Number(body.querySelector("#level").value) || 1;
         Aseo.setStatus(status, "Comprimiendo…");
-        const data = new Uint8Array(await file.arrayBuffer());
+        const data = await Aseo.readPdfFile(file);
         const srcPdf = await pdfjsLib.getDocument({ data: data.slice() }).promise;
         const { PDFDocument } = PDFLib;
         const out = await PDFDocument.create();

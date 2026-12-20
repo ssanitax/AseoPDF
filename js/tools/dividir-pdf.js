@@ -340,8 +340,7 @@ window.AseoTools = window.AseoTools || {};
       state.pageGroup.clear();
       state.groupCount = 2;
       state.activeGroup = 0;
-      const buffer = await file.arrayBuffer();
-      state.pdfBytes = new Uint8Array(buffer);
+      state.pdfBytes = await Aseo.readPdfFile(file);
       state.fileName = file.name;
       state.pdfDoc = await pdfjsLib.getDocument({ data: state.pdfBytes.slice() }).promise;
       state.pageCount = state.pdfDoc.numPages;
@@ -462,7 +461,7 @@ window.AseoTools = window.AseoTools || {};
         }
         loadPdf(file).catch((err) => {
           console.error(err);
-          setStatus("No se pudo leer el PDF.", true);
+          setStatus(err.cancelled ? err.message : "No se pudo leer el PDF.", true);
           resetApp();
         });
       },

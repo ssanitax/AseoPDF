@@ -90,8 +90,7 @@ window.AseoTools = window.AseoTools || {};
     }
 
     async function loadItemMeta(item) {
-      const buffer = await item.file.arrayBuffer();
-      item.bytes = new Uint8Array(buffer);
+      item.bytes = await Aseo.readPdfFile(item.file);
       const doc = await pdfjsLib.getDocument({ data: item.bytes.slice() }).promise;
       item.pageCount = doc.numPages;
       if (doc.numPages > 0) {
@@ -245,6 +244,7 @@ window.AseoTools = window.AseoTools || {};
       dz.classList.add("hidden");
       panel.classList.remove("hidden");
       Aseo.setStatus(status, "Cargando vistas previas…");
+      const failed = [];
       for (const file of filtered) {
         const item = { id: uid(), file, pageCount: 0, thumb: null, bytes: null };
         items.push(item);
@@ -254,12 +254,16 @@ window.AseoTools = window.AseoTools || {};
         } catch (err) {
           console.error(err);
           items = items.filter((x) => x.id !== item.id);
-          Aseo.setStatus(status, `No se pudo leer ${file.name}.`, true);
+          failed.push(err.cancelled ? `${file.name} (sin contraseña)` : file.name);
         }
         renderList();
       }
       updateRunBtn();
-      Aseo.setStatus(status, items.length ? "Listo. Ordena y previsualiza antes de unir." : "");
+      if (failed.length) {
+        Aseo.setStatus(status, `No se ha añadido: ${failed.join(", ")}.`, true);
+      } else {
+        Aseo.setStatus(status, items.length ? "Listo. Ordena y previsualiza antes de unir." : "");
+      }
     }
 
     Aseo.bindDropzone({

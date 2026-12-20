@@ -96,7 +96,26 @@ window.AseoTools = window.AseoTools || {};
               <input type="file" id="sigFile" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden />
               <button type="button" class="btn btn-ghost" id="sigBrowseBtn">Subir imagen de firma</button>
               <div id="sigImagePreview" class="sig-image-preview hidden"></div>
-              <p id="sigFileLabel" class="help">El fondo blanco se vuelve transparente automáticamente.</p>
+              <p id="sigFileLabel" class="help">Sube una foto o escaneo de tu firma. Después podrás girarla y quitarle el fondo.</p>
+              <div id="sigImgOpts" class="sig-img-opts hidden">
+                <div class="sig-opt-block">
+                  <span>Girar</span>
+                  <div class="sig-rotate-row">
+                    <button type="button" class="btn btn-ghost btn-sm" id="sigRotLeft" title="Girar 90° a la izquierda" aria-label="Girar 90° a la izquierda">⟲ 90°</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="sigRotRight" title="Girar 90° a la derecha" aria-label="Girar 90° a la derecha">⟳ 90°</button>
+                  </div>
+                  <span class="sig-size-ends"><small>-45°</small><input type="range" id="sigAngle" min="-45" max="45" step="1" value="0" aria-label="Ajuste fino del giro" /><small>45°</small></span>
+                  <small class="sig-angle-val" id="sigAngleVal">Giro: 0°</small>
+                </div>
+                <label class="opt-row check-row">
+                  <input type="checkbox" id="sigRemoveBg" checked />
+                  <span>Quitar fondo</span>
+                </label>
+                <label class="opt-row" id="sigBgStrengthRow">
+                  <span>Intensidad al quitar el fondo</span>
+                  <span class="sig-size-ends"><small>Suave</small><input type="range" id="sigBgStrength" min="10" max="120" value="45" /><small>Fuerte</small></span>
+                </label>
+              </div>
             </div>
             <label class="opt-row sig-size-row">
               <span>Tamaño de la firma</span>
@@ -155,6 +174,14 @@ window.AseoTools = window.AseoTools || {};
       sigBrowseBtn: body.querySelector("#sigBrowseBtn"),
       sigFileLabel: body.querySelector("#sigFileLabel"),
       sigImagePreview: body.querySelector("#sigImagePreview"),
+      sigImgOpts: body.querySelector("#sigImgOpts"),
+      sigRotLeft: body.querySelector("#sigRotLeft"),
+      sigRotRight: body.querySelector("#sigRotRight"),
+      sigAngle: body.querySelector("#sigAngle"),
+      sigAngleVal: body.querySelector("#sigAngleVal"),
+      sigRemoveBg: body.querySelector("#sigRemoveBg"),
+      sigBgStrength: body.querySelector("#sigBgStrength"),
+      sigBgStrengthRow: body.querySelector("#sigBgStrengthRow"),
       sigWidth: body.querySelector("#sigWidth"),
       placeCount: body.querySelector("#placeCount"),
       clearPlacesBtn: body.querySelector("#clearPlacesBtn"),
@@ -180,6 +207,8 @@ window.AseoTools = window.AseoTools || {};
       pageSizes: [],
       placements: [], // { id, pageIndex, x, y, width, height }
       sigMode: "draw",
+      sigSource: null, // imagen original subida (canvas, ya reducida)
+      sigRotation: 0, // giro total en grados
       /** Transparent PNG ready for preview + embed */
       sigUrl: null,
       sigBytes: null,
@@ -272,6 +301,8 @@ window.AseoTools = window.AseoTools || {};
       els.sigGhost.removeAttribute("src");
       els.sigImagePreview.classList.add("hidden");
       els.sigImagePreview.innerHTML = "";
+      els.sigImgOpts.classList.add("hidden");
+      state.sigSource = null;
     }
 
     function canvasToTransparentPng(sourceCanvas) {
@@ -286,30 +317,121 @@ window.AseoTools = window.AseoTools || {};
       });
     }
 
-    /** Make near-white / light pixels transparent (for photo signatures). */
-    function whitesToTransparent(img) {
+    /** Copia la imagen subida a un canvas, reduciendo fotos enormes. */
+    function imageToCanvas(img, maxSide = 1600) {
+      const w0 = img.naturalWidth || img.width;
+      const h0 = img.naturalHeight || img.height;
+      const s = Math.min(1, maxSide / Math.max(w0, h0));
       const c = document.createElement("canvas");
-      c.width = img.naturalWidth || img.width;
-      c.height = img.naturalHeight || img.height;
-      const ctx = c.getContext("2d");
-      ctx.drawImage(img, 0, 0);
+      c.width = Math.max(1, Math.round(w0 * s));
+      c.height = Math.max(1, Math.round(h0 * s));
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      return c;
+    }
+
+    /**
+     * Quita el fondo de una foto de firma. El color del fondo se calcula a
+     * partir de los bordes de la imagen (sirve para papel blanco, crema o
+     * grisáceo con sombra), y se vuelve transparente todo lo que se parece a
+     * él. `strength` = tolerancia (10 suave … 120 fuerte).
+     */
+    function removeBackground(src, strength) {
+      const c = document.createElement("canvas");
+      c.width = src.width;
+      c.height = src.height;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(src, 0, 0);
       const imageData = ctx.getImageData(0, 0, c.width, c.height);
       const d = imageData.data;
+      const { width: w, height: h } = c;
+
+      // Color de fondo = mediana de los píxeles del marco exterior.
+      const band = Math.max(2, Math.round(Math.min(w, h) * 0.04));
+      const rs = [];
+      const gs = [];
+      const bs = [];
+      const step = Math.max(1, Math.round((w + h) / 400));
+      const sample = (x, y) => {
+        const i = (y * w + x) * 4;
+        if (d[i + 3] < 128) return;
+        rs.push(d[i]);
+        gs.push(d[i + 1]);
+        bs.push(d[i + 2]);
+      };
+      for (let y = 0; y < h; y += step) {
+        for (let x = 0; x < w; x += step) {
+          if (x < band || y < band || x >= w - band || y >= h - band) sample(x, y);
+        }
+      }
+      const median = (arr) => {
+        if (!arr.length) return 255;
+        arr.sort((a, b) => a - b);
+        return arr[arr.length >> 1];
+      };
+      const bg = [median(rs), median(gs), median(bs)];
+      const bgLum = (bg[0] + bg[1] + bg[2]) / 3;
+
+      const hard = strength * 0.6; // por debajo: transparente del todo
+      const soft = strength; // entre hard y soft: borde suave
       for (let i = 0; i < d.length; i += 4) {
-        const r = d[i];
-        const g = d[i + 1];
-        const b = d[i + 2];
-        const max = Math.max(r, g, b);
-        const min = Math.min(r, g, b);
-        // Near white / light gray → transparent
-        if (max > 235 && max - min < 28) {
+        const dist = Math.max(Math.abs(d[i] - bg[0]), Math.abs(d[i + 1] - bg[1]), Math.abs(d[i + 2] - bg[2]));
+        // Lo más claro que el fondo (brillos, papel muy iluminado) también fuera.
+        const lum = (d[i] + d[i + 1] + d[i + 2]) / 3;
+        if (dist <= hard || lum >= bgLum + 4) {
           d[i + 3] = 0;
-        } else if (max > 210 && max - min < 20) {
-          d[i + 3] = Math.round(d[i + 3] * ((235 - max) / 25));
+        } else if (dist < soft) {
+          d[i + 3] = Math.round(d[i + 3] * ((dist - hard) / (soft - hard)));
         }
       }
       ctx.putImageData(imageData, 0, 0);
       return c;
+    }
+
+    /** Gira un canvas `deg` grados; el lienzo crece para que no se corte nada. */
+    function rotateCanvas(src, deg) {
+      const norm = ((deg % 360) + 360) % 360;
+      if (!norm) return src;
+      const rad = (norm * Math.PI) / 180;
+      const cos = Math.abs(Math.cos(rad));
+      const sin = Math.abs(Math.sin(rad));
+      const out = document.createElement("canvas");
+      out.width = Math.max(1, Math.round(src.width * cos + src.height * sin));
+      out.height = Math.max(1, Math.round(src.width * sin + src.height * cos));
+      const ctx = out.getContext("2d");
+      ctx.imageSmoothingQuality = "high";
+      ctx.translate(out.width / 2, out.height / 2);
+      ctx.rotate(rad);
+      ctx.drawImage(src, -src.width / 2, -src.height / 2);
+      return out;
+    }
+
+    /** Vuelve a generar la firma desde la imagen original con las opciones actuales. */
+    async function rebuildImageSignature() {
+      if (!state.sigSource) return;
+      const removeBg = els.sigRemoveBg.checked;
+      els.sigBgStrengthRow.classList.toggle("hidden", !removeBg);
+      const fine = Number(els.sigAngle.value) || 0;
+      const total = state.sigRotation + fine;
+      const shown = ((((total + 180) % 360) + 360) % 360) - 180;
+      els.sigAngleVal.textContent = `Giro: ${shown}°`;
+      let canvas = state.sigSource;
+      if (removeBg) canvas = removeBackground(canvas, Number(els.sigBgStrength.value));
+      canvas = rotateCanvas(canvas, total);
+      await setSignatureFromCanvas(canvas);
+      els.sigImagePreview.innerHTML = `<img src="${state.sigUrl}" alt="Vista de firma" />`;
+      els.sigImagePreview.classList.remove("hidden");
+      els.sigImgOpts.classList.remove("hidden");
+    }
+
+    let rebuildTimer = null;
+    function scheduleRebuild() {
+      clearTimeout(rebuildTimer);
+      rebuildTimer = setTimeout(() => {
+        rebuildImageSignature().catch((err) => {
+          console.error(err);
+          setStatus("No se pudo procesar la imagen.", true);
+        });
+      }, 60);
     }
 
     function cropTransparentBounds(srcCanvas) {
@@ -425,17 +547,29 @@ window.AseoTools = window.AseoTools || {};
         const url = URL.createObjectURL(f);
         const img = await Aseo.loadImage(url);
         URL.revokeObjectURL(url);
-        const cleaned = whitesToTransparent(img);
-        await setSignatureFromCanvas(cleaned);
-        els.sigImagePreview.innerHTML = `<img src="${state.sigUrl}" alt="Vista de firma" />`;
-        els.sigImagePreview.classList.remove("hidden");
+        state.sigSource = imageToCanvas(img);
+        state.sigRotation = 0;
+        els.sigAngle.value = "0";
+        await rebuildImageSignature();
         els.sigFileLabel.textContent = f.name;
-        setStatus("Firma lista. Haz clic en la página para colocarla.");
+        setStatus("Firma lista. Gírala o quita el fondo si hace falta, y haz clic en la página para colocarla.");
       } catch (err) {
         console.error(err);
         setStatus("No se pudo cargar la imagen.", true);
       }
     });
+
+    els.sigRotLeft.addEventListener("click", () => {
+      state.sigRotation = (state.sigRotation + 270) % 360;
+      scheduleRebuild();
+    });
+    els.sigRotRight.addEventListener("click", () => {
+      state.sigRotation = (state.sigRotation + 90) % 360;
+      scheduleRebuild();
+    });
+    els.sigAngle.addEventListener("input", scheduleRebuild);
+    els.sigRemoveBg.addEventListener("change", scheduleRebuild);
+    els.sigBgStrength.addEventListener("input", scheduleRebuild);
 
     els.sigWidth.addEventListener("input", () => {
       const w = Number(els.sigWidth.value);
@@ -637,7 +771,7 @@ window.AseoTools = window.AseoTools || {};
     });
 
     async function openFile(file) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
+      const bytes = await Aseo.readPdfFile(file);
       const pdfDoc = await loadPdfJs(bytes);
       state.pdfBytes = bytes;
       state.pdfDoc = pdfDoc;
@@ -743,7 +877,7 @@ window.AseoTools = window.AseoTools || {};
         }
         openFile(f).catch((err) => {
           console.error(err);
-          setStatus("No se pudo abrir el PDF.", true);
+          setStatus(err.cancelled ? err.message : "No se pudo abrir el PDF.", true);
         });
       },
     });
@@ -1260,7 +1394,7 @@ window.AseoTools = window.AseoTools || {};
     });
 
     async function openFile(file) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
+      const bytes = await Aseo.readPdfFile(file);
       const pdfDoc = await loadPdfJs(bytes);
       state.pdfBytes = bytes;
       state.pdfDoc = pdfDoc;
@@ -1430,7 +1564,7 @@ window.AseoTools = window.AseoTools || {};
         }
         openFile(f).catch((err) => {
           console.error(err);
-          setStatus("No se pudo abrir el PDF.", true);
+          setStatus(err.cancelled ? err.message : "No se pudo abrir el PDF.", true);
         });
       },
     });
@@ -1694,7 +1828,7 @@ window.AseoTools = window.AseoTools || {};
     });
 
     async function openFile(file) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
+      const bytes = await Aseo.readPdfFile(file);
       const pdfDoc = await loadPdfJs(bytes);
       state.pdfBytes = bytes;
       state.pdfDoc = pdfDoc;
@@ -1795,7 +1929,511 @@ window.AseoTools = window.AseoTools || {};
         }
         openFile(f).catch((err) => {
           console.error(err);
-          setStatus("No se pudo abrir el PDF.", true);
+          setStatus(err.cancelled ? err.message : "No se pudo abrir el PDF.", true);
+        });
+      },
+    });
+  };
+  /* ——— Borrar (pincel / recuadro, color de la hoja, irrecuperable) ——— */
+  window.AseoTools["borrar-pdf"] = async function (body) {
+    body.innerHTML = `
+      <section class="dropzone tool-drop" id="dz" tabindex="0">
+        <input type="file" id="fileInput" accept="application/pdf,.pdf" hidden />
+        <div class="dropzone-inner compact">
+          <p class="lede">Borra lo que quieras con un pincel o un recuadro. Por defecto se pinta del color de la hoja y, al descargar, lo borrado ya no se puede recuperar.</p>
+          <button type="button" class="btn btn-primary" id="browseBtn">Elegir PDF</button>
+          <p class="hint">También puedes soltar el archivo aquí</p>
+        </div>
+      </section>
+      <section id="workspace" class="workspace edit-workspace hidden">
+        <aside class="controls">
+          <div class="file-meta">
+            <p class="file-label">Archivo</p>
+            <p id="fileName" class="file-name">—</p>
+            <p id="pageCount" class="file-pages">0 páginas</p>
+          </div>
+          <div class="control-block">
+            <h2>1. Herramienta</h2>
+            <div class="mode-toggle erase-modes" role="group" aria-label="Forma de borrar">
+              <button type="button" class="mode-btn active" data-mode="brush" id="modeBrush">Pincel</button>
+              <button type="button" class="mode-btn" data-mode="rect" id="modeRect">Recuadro</button>
+            </div>
+            <label class="opt-row sig-size-row" id="brushRow">
+              <span>Grosor del pincel</span>
+              <span class="sig-size-ends"><small>Fino</small><input type="range" id="brushSize" min="3" max="60" value="14" /><small>Grueso</small></span>
+            </label>
+            <p class="help" id="modeHelp">Pinta por encima de lo que quieras borrar.</p>
+          </div>
+          <div class="control-block">
+            <h2>2. Color</h2>
+            <label class="opt-row check-row">
+              <input type="checkbox" id="autoColor" checked />
+              <span>Color de la hoja (automático)</span>
+            </label>
+            <div class="erase-color-row">
+              <span class="erase-swatch" id="swatch" title="Color con el que se borra"></span>
+              <input type="color" id="customColor" value="#ffffff" disabled aria-label="Elegir color" />
+              <button type="button" class="btn btn-ghost btn-sm" id="pickBtn" title="Coger un color de la página">Cuentagotas</button>
+            </div>
+            <p class="help" id="colorHelp">Se usa el color de fondo de cada página.</p>
+          </div>
+          <div class="control-block">
+            <div class="summary">
+              <div class="stat"><span id="opCount">0</span><small>borrados</small></div>
+              <div class="stat"><span id="dirtyPages">0</span><small>págs. afectadas</small></div>
+            </div>
+            <div class="actions compact-actions">
+              <button type="button" class="btn btn-ghost" id="undoBtn">Deshacer</button>
+              <button type="button" class="btn btn-ghost" id="clearPageBtn">Limpiar página</button>
+              <button type="button" class="btn btn-ghost" id="clearAllBtn">Limpiar todo</button>
+            </div>
+            <p class="help">Las páginas en las que borres se convierten en imagen al descargar, para que lo de debajo desaparezca de verdad.</p>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn btn-primary" id="exportBtn" disabled>Descargar PDF</button>
+            <button type="button" class="btn btn-ghost" id="resetBtn">Otro PDF</button>
+          </div>
+          <p id="status" class="status" role="status"></p>
+        </aside>
+        <div class="pages-panel edit-preview-panel">
+          <div class="pages-toolbar">
+            <h2>Página</h2>
+            <div class="page-nav">
+              <button type="button" class="btn btn-ghost btn-sm" id="prevPage">←</button>
+              <span id="pageLabel">Pág. 1</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="nextPage">→</button>
+            </div>
+          </div>
+          <div class="edit-stage-wrap">
+            <div id="editStage" class="edit-stage redact-stage">
+              <canvas id="pageCanvas"></canvas>
+              <canvas id="overlayCanvas" class="redact-overlay erase-overlay"></canvas>
+            </div>
+          </div>
+          <div id="thumbs" class="edit-thumbs"></div>
+        </div>
+      </section>
+    `;
+
+    const $ = (sel) => body.querySelector(sel);
+    const els = {
+      dz: $("#dz"),
+      input: $("#fileInput"),
+      browseBtn: $("#browseBtn"),
+      workspace: $("#workspace"),
+      fileName: $("#fileName"),
+      pageCount: $("#pageCount"),
+      modeBrush: $("#modeBrush"),
+      modeRect: $("#modeRect"),
+      brushRow: $("#brushRow"),
+      brushSize: $("#brushSize"),
+      modeHelp: $("#modeHelp"),
+      autoColor: $("#autoColor"),
+      swatch: $("#swatch"),
+      customColor: $("#customColor"),
+      pickBtn: $("#pickBtn"),
+      colorHelp: $("#colorHelp"),
+      opCount: $("#opCount"),
+      dirtyPages: $("#dirtyPages"),
+      undoBtn: $("#undoBtn"),
+      clearPageBtn: $("#clearPageBtn"),
+      clearAllBtn: $("#clearAllBtn"),
+      exportBtn: $("#exportBtn"),
+      resetBtn: $("#resetBtn"),
+      status: $("#status"),
+      prevPage: $("#prevPage"),
+      nextPage: $("#nextPage"),
+      pageLabel: $("#pageLabel"),
+      pageCanvas: $("#pageCanvas"),
+      overlay: $("#overlayCanvas"),
+      thumbs: $("#thumbs"),
+    };
+
+    const state = {
+      pdfBytes: null,
+      pdfDoc: null,
+      fileName: "",
+      pageCount: 0,
+      pageIndex: 0,
+      renderScale: 1.4,
+      /**
+       * ops[pageIndex] = lista de borrados, en coordenadas relativas (0..1)
+       * de la página tal como se ve:
+       *  { type: "stroke", points: [[u,v],…], width (fracción del ancho), color }
+       *  { type: "rect", x, y, w, h, color }
+       */
+      ops: [],
+      pageColors: [], // color de fondo detectado por página
+      mode: "brush", // brush | rect | pick
+      current: null, // borrado en curso
+      hover: null, // posición del ratón para enseñar el pincel
+    };
+
+    const octx = els.overlay.getContext("2d");
+    const setStatus = (msg, isError) => Aseo.setStatus(els.status, msg, isError);
+
+    /* — Color — */
+    const toHex = (r, g, b) => "#" + [r, g, b].map((n) => n.toString(16).padStart(2, "0")).join("");
+
+    /** Color más frecuente de la página (el del papel), agrupando tonos parecidos. */
+    function dominantColor(canvas) {
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const { width: w, height: h } = canvas;
+      const data = ctx.getImageData(0, 0, w, h).data;
+      const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 40000)));
+      const bins = new Map();
+      for (let y = 0; y < h; y += step) {
+        for (let x = 0; x < w; x += step) {
+          const i = (y * w + x) * 4;
+          const key = ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
+          let b = bins.get(key);
+          if (!b) bins.set(key, (b = { n: 0, r: 0, g: 0, b: 0 }));
+          b.n++;
+          b.r += data[i];
+          b.g += data[i + 1];
+          b.b += data[i + 2];
+        }
+      }
+      let best = null;
+      for (const b of bins.values()) if (!best || b.n > best.n) best = b;
+      if (!best) return "#ffffff";
+      return toHex(Math.round(best.r / best.n), Math.round(best.g / best.n), Math.round(best.b / best.n));
+    }
+
+    function activeColor() {
+      if (els.autoColor.checked) return state.pageColors[state.pageIndex] || "#ffffff";
+      return els.customColor.value;
+    }
+
+    function refreshColorUi() {
+      const auto = els.autoColor.checked;
+      els.customColor.disabled = auto;
+      els.swatch.style.background = activeColor();
+      els.colorHelp.textContent = auto
+        ? "Se usa el color de fondo de cada página."
+        : "Se usa el color elegido. Con el cuentagotas puedes cogerlo de la página.";
+    }
+
+    /* — Modo — */
+    function setMode(mode) {
+      state.mode = mode;
+      els.modeBrush.classList.toggle("active", mode === "brush");
+      els.modeRect.classList.toggle("active", mode === "rect");
+      els.pickBtn.classList.toggle("active", mode === "pick");
+      els.brushRow.classList.toggle("hidden", mode !== "brush");
+      els.modeHelp.textContent =
+        mode === "brush"
+          ? "Pinta por encima de lo que quieras borrar."
+          : mode === "rect"
+            ? "Arrastra para borrar un recuadro."
+            : "Haz clic en la página para coger ese color.";
+      els.overlay.classList.toggle("picking", mode === "pick");
+      els.overlay.classList.toggle("brushing", mode === "brush");
+      drawOverlay();
+    }
+
+    /* — Dibujo — */
+    function drawOp(ctx, op, W, H) {
+      ctx.fillStyle = op.color;
+      ctx.strokeStyle = op.color;
+      if (op.type === "rect") {
+        ctx.fillRect(op.x * W, op.y * H, op.w * W, op.h * H);
+        return;
+      }
+      const lw = op.width * W;
+      ctx.lineWidth = lw;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      const pts = op.points;
+      if (pts.length === 1) {
+        ctx.beginPath();
+        ctx.arc(pts[0][0] * W, pts[0][1] * H, lw / 2, 0, Math.PI * 2);
+        ctx.fill();
+        return;
+      }
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0] * W, pts[0][1] * H);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0] * W, pts[i][1] * H);
+      ctx.stroke();
+    }
+
+    function drawOverlay() {
+      const W = els.overlay.width;
+      const H = els.overlay.height;
+      octx.clearRect(0, 0, W, H);
+      (state.ops[state.pageIndex] || []).forEach((op) => drawOp(octx, op, W, H));
+      if (state.current) drawOp(octx, state.current, W, H);
+      // Contorno del pincel bajo el ratón
+      if (state.mode === "brush" && state.hover && !state.current) {
+        const r = (brushWidthFrac() * W) / 2;
+        octx.save();
+        octx.lineWidth = 1;
+        octx.strokeStyle = "rgba(0,0,0,0.55)";
+        octx.setLineDash([3, 3]);
+        octx.beginPath();
+        octx.arc(state.hover[0] * W, state.hover[1] * H, r, 0, Math.PI * 2);
+        octx.stroke();
+        octx.restore();
+      }
+      if (state.current && state.current.type === "rect") {
+        octx.save();
+        octx.strokeStyle = "rgba(0,0,0,0.6)";
+        octx.setLineDash([4, 3]);
+        const c = state.current;
+        octx.strokeRect(c.x * W, c.y * H, c.w * W, c.h * H);
+        octx.restore();
+      }
+    }
+
+    /** Grosor del pincel: el valor del deslizador está en puntos de PDF. */
+    function brushWidthFrac() {
+      const size = state.pageSizesPt && state.pageSizesPt[state.pageIndex];
+      const wPt = size ? size.width : 595;
+      return Number(els.brushSize.value) / wPt;
+    }
+
+    function toRel(e) {
+      const r = els.overlay.getBoundingClientRect();
+      return [
+        Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+        Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
+      ];
+    }
+
+    function rectFrom(a, b) {
+      return {
+        x: Math.min(a[0], b[0]),
+        y: Math.min(a[1], b[1]),
+        w: Math.abs(a[0] - b[0]),
+        h: Math.abs(a[1] - b[1]),
+      };
+    }
+
+    let rectStart = null;
+    els.overlay.addEventListener("pointerdown", (e) => {
+      if (!state.pdfBytes || e.button > 0) return;
+      e.preventDefault();
+      const p = toRel(e);
+      if (state.mode === "pick") {
+        const c = els.pageCanvas;
+        const px = c.getContext("2d").getImageData(Math.floor(p[0] * (c.width - 1)), Math.floor(p[1] * (c.height - 1)), 1, 1).data;
+        els.autoColor.checked = false;
+        els.customColor.value = toHex(px[0], px[1], px[2]);
+        refreshColorUi();
+        setMode("brush");
+        setStatus(`Color ${els.customColor.value} elegido.`);
+        return;
+      }
+      els.overlay.setPointerCapture(e.pointerId);
+      if (state.mode === "brush") {
+        state.current = { type: "stroke", points: [p], width: brushWidthFrac(), color: activeColor() };
+      } else {
+        rectStart = p;
+        state.current = { type: "rect", x: p[0], y: p[1], w: 0, h: 0, color: activeColor() };
+      }
+      drawOverlay();
+    });
+
+    els.overlay.addEventListener("pointermove", (e) => {
+      if (!state.pdfBytes) return;
+      const p = toRel(e);
+      state.hover = p;
+      if (state.current) {
+        e.preventDefault();
+        if (state.current.type === "stroke") {
+          const last = state.current.points[state.current.points.length - 1];
+          if (Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.0015) state.current.points.push(p);
+        } else {
+          Object.assign(state.current, rectFrom(rectStart, p));
+        }
+      }
+      drawOverlay();
+    });
+
+    function finishOp() {
+      const op = state.current;
+      state.current = null;
+      rectStart = null;
+      if (!op) return;
+      if (op.type === "rect" && (op.w < 0.003 || op.h < 0.003)) {
+        drawOverlay();
+        return;
+      }
+      (state.ops[state.pageIndex] = state.ops[state.pageIndex] || []).push(op);
+      updateStats();
+      drawOverlay();
+    }
+    els.overlay.addEventListener("pointerup", finishOp);
+    els.overlay.addEventListener("pointercancel", finishOp);
+    els.overlay.addEventListener("pointerleave", () => {
+      state.hover = null;
+      if (!state.current) drawOverlay();
+    });
+
+    /* — Estado / páginas — */
+    function updateStats() {
+      const total = state.ops.reduce((n, l) => n + (l ? l.length : 0), 0);
+      els.opCount.textContent = String(total);
+      els.dirtyPages.textContent = String(state.ops.filter((l) => l && l.length).length);
+      els.exportBtn.disabled = !state.pdfBytes || total === 0;
+      body.querySelectorAll(".edit-thumb").forEach((t) => {
+        t.classList.toggle("has-redact", !!(state.ops[Number(t.dataset.index)] || []).length);
+      });
+    }
+
+    async function showPage(index) {
+      state.pageIndex = index;
+      els.pageLabel.textContent = `Pág. ${index + 1} / ${state.pageCount}`;
+      const page = await state.pdfDoc.getPage(index + 1);
+      const viewport = page.getViewport({ scale: state.renderScale });
+      const canvas = els.pageCanvas;
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+      const real = page.getViewport({ scale: 1 });
+      state.pageSizesPt[index] = { width: real.width, height: real.height };
+      if (!state.pageColors[index]) state.pageColors[index] = dominantColor(canvas);
+      els.overlay.width = canvas.width;
+      els.overlay.height = canvas.height;
+      refreshColorUi();
+      drawOverlay();
+      body.querySelectorAll(".edit-thumb").forEach((t) => {
+        t.classList.toggle("active", Number(t.dataset.index) === index);
+      });
+    }
+
+    els.modeBrush.addEventListener("click", () => setMode("brush"));
+    els.modeRect.addEventListener("click", () => setMode("rect"));
+    els.pickBtn.addEventListener("click", () => setMode(state.mode === "pick" ? "brush" : "pick"));
+    els.brushSize.addEventListener("input", drawOverlay);
+    els.autoColor.addEventListener("change", refreshColorUi);
+    els.customColor.addEventListener("input", refreshColorUi);
+
+    els.undoBtn.addEventListener("click", () => {
+      const list = state.ops[state.pageIndex];
+      if (list && list.length) list.pop();
+      updateStats();
+      drawOverlay();
+    });
+    els.clearPageBtn.addEventListener("click", () => {
+      state.ops[state.pageIndex] = [];
+      updateStats();
+      drawOverlay();
+      setStatus("Página limpia.");
+    });
+    els.clearAllBtn.addEventListener("click", () => {
+      state.ops = Array.from({ length: state.pageCount }, () => []);
+      updateStats();
+      drawOverlay();
+      setStatus("Todos los borrados quitados.");
+    });
+    els.prevPage.addEventListener("click", () => {
+      if (state.pageIndex > 0) showPage(state.pageIndex - 1);
+    });
+    els.nextPage.addEventListener("click", () => {
+      if (state.pageIndex < state.pageCount - 1) showPage(state.pageIndex + 1);
+    });
+
+    async function openFile(file) {
+      const bytes = await Aseo.readPdfFile(file);
+      const pdfDoc = await loadPdfJs(bytes);
+      Object.assign(state, {
+        pdfBytes: bytes,
+        pdfDoc,
+        fileName: file.name,
+        pageCount: pdfDoc.numPages,
+        pageIndex: 0,
+        ops: Array.from({ length: pdfDoc.numPages }, () => []),
+        pageColors: [],
+        pageSizesPt: [],
+        current: null,
+      });
+      els.fileName.textContent = file.name;
+      els.pageCount.textContent = `${pdfDoc.numPages} página${pdfDoc.numPages === 1 ? "" : "s"}`;
+      els.dz.classList.add("hidden");
+      els.workspace.classList.remove("hidden");
+      els.thumbs.innerHTML = "";
+      for (let i = 0; i < pdfDoc.numPages; i++) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "edit-thumb";
+        btn.dataset.index = String(i);
+        btn.textContent = String(i + 1);
+        btn.addEventListener("click", () => showPage(i));
+        els.thumbs.appendChild(btn);
+      }
+      updateStats();
+      setMode(state.mode);
+      await showPage(0);
+      setStatus("Pinta o arrastra sobre lo que quieras borrar.");
+    }
+
+    /* — Exportar: las páginas con borrados se aplanan a imagen (irrecuperable) — */
+    els.exportBtn.addEventListener("click", async () => {
+      try {
+        els.exportBtn.disabled = true;
+        const { PDFDocument } = PDFLib;
+        const out = await PDFDocument.create();
+        const src = await Aseo.loadPdf(state.pdfBytes);
+        for (let i = 0; i < state.pageCount; i++) {
+          setStatus(`Procesando página ${i + 1}/${state.pageCount}…`);
+          const list = state.ops[i] || [];
+          if (!list.length) {
+            const [copied] = await out.copyPages(src, [i]);
+            out.addPage(copied);
+            continue;
+          }
+          const page = await state.pdfDoc.getPage(i + 1);
+          const viewport = page.getViewport({ scale: 2.5 });
+          const canvas = document.createElement("canvas");
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          list.forEach((op) => drawOp(ctx, op, canvas.width, canvas.height));
+          const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.93));
+          const img = await out.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+          const size = page.getViewport({ scale: 1 });
+          const p = out.addPage([size.width, size.height]);
+          p.drawImage(img, { x: 0, y: 0, width: size.width, height: size.height });
+        }
+        const result = await out.save();
+        Aseo.downloadBytes(result, `${Aseo.baseName(state.fileName)}-borrado.pdf`, "application/pdf");
+        setStatus("PDF descargado. Lo borrado ya no se puede recuperar.");
+      } catch (err) {
+        console.error(err);
+        setStatus(err.message || "No se pudo generar el PDF.", true);
+      } finally {
+        updateStats();
+      }
+    });
+
+    els.resetBtn.addEventListener("click", () => {
+      state.pdfBytes = null;
+      state.pdfDoc = null;
+      state.ops = [];
+      els.workspace.classList.add("hidden");
+      els.dz.classList.remove("hidden");
+      setStatus("");
+    });
+
+    Aseo.bindDropzone({
+      dropzone: els.dz,
+      input: els.input,
+      browseBtn: els.browseBtn,
+      accept: "application/pdf,.pdf",
+      multiple: false,
+      onFiles: (files) => {
+        const f = files.find(isPdf);
+        if (!f) {
+          setStatus("Elige un PDF.", true);
+          return;
+        }
+        openFile(f).catch((err) => {
+          console.error(err);
+          setStatus(err.cancelled ? err.message : "No se pudo abrir el PDF.", true);
         });
       },
     });

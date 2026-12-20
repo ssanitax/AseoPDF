@@ -205,8 +205,7 @@ window.AseoTools = window.AseoTools || {};
       els.exportBtn.disabled = true;
       els.pagesGrid.innerHTML = "";
       state.selected.clear();
-      const buffer = await file.arrayBuffer();
-      state.pdfBytes = new Uint8Array(buffer);
+      state.pdfBytes = await Aseo.readPdfFile(file);
       state.fileName = file.name;
       state.pdfDoc = await pdfjsLib.getDocument({ data: state.pdfBytes.slice() }).promise;
       state.pageCount = state.pdfDoc.numPages;
@@ -285,7 +284,7 @@ window.AseoTools = window.AseoTools || {};
         }
         loadPdf(file).catch((err) => {
           console.error(err);
-          setStatus("No se pudo leer el PDF.", true);
+          setStatus(err.cancelled ? err.message : "No se pudo leer el PDF.", true);
           resetApp();
         });
       },
